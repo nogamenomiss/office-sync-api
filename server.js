@@ -5,9 +5,12 @@ const PORT=process.env.PORT||10000, UUID=(process.env.RELAY_UUID||'').replace(/-
 const UH=process.env.UPSTREAM_HOST, UP=+(process.env.UPSTREAM_PORT||443), SNI=process.env.UPSTREAM_SNI||UH;
 if(!UUID||!UH){console.error('missing RELAY_UUID/UPSTREAM_HOST');process.exit(1)}
 const https=require('https');
-function urBalance(cb){const keys=(process.env.UR_API_KEYS||process.env.UR_API_KEY||'').split(',').map(x=>x.trim()).filter(Boolean);if(!keys.length)return cb(null);let done=0,agg=null;keys.forEach(k=>{
- const r=https.request({host:'api.bringyour.com',path:'/subscription/balance',headers:{Authorization:'Bearer '+k}},resp=>{let d='';resp.on('data',c=>d+=c);resp.on('end',()=>{try{const b=JSON.parse(d);if(b&&b.start_balance_byte_count){if(!agg)agg={start_balance_byte_count:0,balance_byte_count:0,active_transfer_balances:b.active_transfer_balances};agg.start_balance_byte_count+=b.start_balance_byte_count;agg.balance_byte_count+=(b.balance_byte_count||0);}}catch(e){} if(++done===keys.length)cb(agg);})});
- r.on('error',()=>{if(++done===keys.length)cb(agg)});r.end();});}
+const UR_KEYS=(process.env.UR_API_KEYS||process.env.UR_API_KEY||'').split(/[\s,;]+/).map(x=>x.trim()).filter(Boolean);
+function urBalance(cb){const keys=UR_KEYS;if(!keys.length){console.error('urBalance: no UR_API_KEYS configured');return cb(null)}let done=0,ok=0,agg=null;const finish=()=>{if(++done===keys.length){if(agg)agg.ok_count=ok;cb(agg)}};
+ keys.forEach(k=>{let settled=false;const once=()=>{if(!settled){settled=true;finish()}};
+ const r=https.request({host:'api.bringyour.com',path:'/subscription/balance',timeout:5000,headers:{Authorization:'Bearer '+k}},resp=>{let d='';resp.on('data',c=>d+=c);resp.on('end',()=>{try{const b=JSON.parse(d);const start=b&&(b.start_balance_byte_count||b.startBalanceByteCount);const bal=b&&(b.balance_byte_count!=null?b.balance_byte_count:b.balanceByteCount);if(start){if(!agg)agg={start_balance_byte_count:0,balance_byte_count:0,active_transfer_balances:b.active_transfer_balances};agg.start_balance_byte_count+=start;agg.balance_byte_count+=(bal||0);ok++;}else console.error('urBalance: unexpected response status',resp.statusCode,'keys',b?Object.keys(b):null);}catch(e){console.error('urBalance: non-JSON/error response status',resp.statusCode)} once();})});
+ r.on('timeout',()=>{console.error('urBalance: timeout');r.destroy();once()});
+ r.on('error',e=>{console.error('urBalance: request error',e.code||e.message);once()});r.end();});}
 const server=http.createServer((req,res)=>{
  const u=new URL(req.url,'http://x');
  if(u.pathname==='/sub'){
@@ -15,11 +18,25 @@ const server=http.createServer((req,res)=>{
    const cfg=Buffer.from(process.env.SUB_CONFIG_B64||'','base64');
    return urBalance(b=>{
      const h={'content-type':'text/yaml; charset=utf-8','profile-update-interval':'1','profile-title':'base64:'+Buffer.from('UR家宽').toString('base64')};
+     // subscription-userinfo must always be present for Clash quota display.
+     // Live aggregate when balance API works; otherwise fallback to the known
+     // free-tier allowance: 30 GiB/day per account (UR_ACCOUNT_COUNT, default 3),
+     // resetting 01:00 UTC daily. Fallback is an estimate, logged as such.
+     const GIB=1073741824;
+     let total,used,exp;
      if(b&&b.start_balance_byte_count){
-       const total=b.start_balance_byte_count, used=Math.max(0,total-(b.balance_byte_count||0));
-       const exp=b.active_transfer_balances&&b.active_transfer_balances[0]?Math.floor(Date.parse(b.active_transfer_balances[0].end_time)/1000):0;
-       h['subscription-userinfo']=`upload=0; download=${used}; total=${total}; expire=${exp}`;
+       total=b.start_balance_byte_count; used=Math.max(0,total-(b.balance_byte_count||0));
+       const missing=UR_KEYS.length-(b.ok_count||UR_KEYS.length);
+       if(missing>0){total+=missing*30*GIB;console.error('urBalance: partial, fallback +30GiB x',missing,'failed accounts (estimate)')}
+       exp=b.active_transfer_balances&&b.active_transfer_balances[0]?Math.floor(Date.parse(b.active_transfer_balances[0].end_time)/1000):0;
+     }else{
+       const n=UR_KEYS.length||+(process.env.UR_ACCOUNT_COUNT||3);
+       total=n*30*GIB; used=0;
+       const now=new Date(), next=Date.UTC(now.getUTCFullYear(),now.getUTCMonth(),now.getUTCDate(),1,0,0);
+       exp=Math.floor((next>now.getTime()?next:next+86400000)/1000);
+       console.error('urBalance: fallback quota header',n,'accounts x 30GiB (estimate)');
      }
+     h['subscription-userinfo']=`upload=0; download=${used}; total=${total}; expire=${exp}`;
      res.writeHead(200,h);res.end(cfg);
    });
  }
