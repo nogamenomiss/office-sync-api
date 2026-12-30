@@ -5,16 +5,16 @@ const PORT=process.env.PORT||10000, UUID=(process.env.RELAY_UUID||'').replace(/-
 const UH=process.env.UPSTREAM_HOST, UP=+(process.env.UPSTREAM_PORT||443), SNI=process.env.UPSTREAM_SNI||UH;
 if(!UUID||!UH){console.error('missing RELAY_UUID/UPSTREAM_HOST');process.exit(1)}
 const https=require('https');
-function urBalance(cb){const k=process.env.UR_API_KEY;if(!k)return cb(null);
- const r=https.request({host:'api.bringyour.com',path:'/subscription/balance',headers:{Authorization:'Bearer '+k}},resp=>{let d='';resp.on('data',c=>d+=c);resp.on('end',()=>{try{cb(JSON.parse(d))}catch(e){cb(null)}})});
- r.on('error',()=>cb(null));r.end();}
+function urBalance(cb){const keys=(process.env.UR_API_KEYS||process.env.UR_API_KEY||'').split(',').map(x=>x.trim()).filter(Boolean);if(!keys.length)return cb(null);let done=0,agg=null;keys.forEach(k=>{
+ const r=https.request({host:'api.bringyour.com',path:'/subscription/balance',headers:{Authorization:'Bearer '+k}},resp=>{let d='';resp.on('data',c=>d+=c);resp.on('end',()=>{try{const b=JSON.parse(d);if(b&&b.start_balance_byte_count){if(!agg)agg={start_balance_byte_count:0,balance_byte_count:0,active_transfer_balances:b.active_transfer_balances};agg.start_balance_byte_count+=b.start_balance_byte_count;agg.balance_byte_count+=(b.balance_byte_count||0);}}catch(e){} if(++done===keys.length)cb(agg);})});
+ r.on('error',()=>{if(++done===keys.length)cb(agg)});r.end();});}
 const server=http.createServer((req,res)=>{
  const u=new URL(req.url,'http://x');
  if(u.pathname==='/sub'){
    if(!process.env.SUB_TOKEN||u.searchParams.get('token')!==process.env.SUB_TOKEN){res.writeHead(404);return res.end()}
    const cfg=Buffer.from(process.env.SUB_CONFIG_B64||'','base64');
    return urBalance(b=>{
-     const h={'content-type':'text/yaml; charset=utf-8','profile-update-interval':'24','profile-title':'base64:'+Buffer.from('UR家宽').toString('base64')};
+     const h={'content-type':'text/yaml; charset=utf-8','profile-update-interval':'1','profile-title':'base64:'+Buffer.from('UR家宽').toString('base64')};
      if(b&&b.start_balance_byte_count){
        const total=b.start_balance_byte_count, used=Math.max(0,total-(b.balance_byte_count||0));
        const exp=b.active_transfer_balances&&b.active_transfer_balances[0]?Math.floor(Date.parse(b.active_transfer_balances[0].end_time)/1000):0;
